@@ -7,6 +7,7 @@ import type {
   RecordAttachment,
 } from '../types.ts';
 import { getRecordVerificationCode } from './deptLogic.ts';
+import { sanitizeUntrustedText } from './rateLimiter.ts';
 import { normalizeLegacyCentralPortalName } from './universityAdmin.ts';
 
 export interface PublicBrandingSnapshot {
@@ -447,7 +448,7 @@ export function sanitizePublicSubmissionPayload(
     if (rawVal === undefined || rawVal === null) {
       safeData[field.id] = '';
     } else {
-      safeData[field.id] = String(rawVal).trim().slice(0, 2000);
+      safeData[field.id] = sanitizeUntrustedText(rawVal, 2000);
     }
   }
 
@@ -472,7 +473,7 @@ export function sanitizePublicSubmissionPayload(
           typeof att.id === 'string' && att.id.trim()
             ? att.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
             : `att-${Date.now()}-${safeAttachments.length}`,
-        name: String(att.name || 'attachment.jpg').slice(0, 140),
+        name: sanitizeUntrustedText(att.name || 'attachment.jpg', 140) || 'attachment.jpg',
         dataUrl: att.dataUrl,
         kind,
         uploadedAt: typeof att.uploadedAt === 'string' ? att.uploadedAt : new Date().toISOString(),

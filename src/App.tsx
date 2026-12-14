@@ -762,6 +762,8 @@ export default function App() {
   const [publicErrors, setPublicErrors] = useState<Record<string, string>>({});
   const [publicDuplicateError, setPublicDuplicateError] = useState<string>('');
   const [publicSubmitting, setPublicSubmitting] = useState(false);
+  const publicSubmittingRef = useRef(false);
+  const publicSubmissionIdemKeyRef = useRef<string>('');
   const [publicSubmitOutcome, setPublicSubmitOutcome] = useState<{
     recordId: string;
     record: FormRecord;
@@ -8124,6 +8126,7 @@ export default function App() {
 
     const handlePublicSubmit = async (e: React.FormEvent) => {
       e.preventDefault();
+      if (publicSubmittingRef.current || publicSubmitting) return;
       if (!publicWs || !publicForm || !availability?.canAccept) return;
 
       const errs = validateRecordInput(publicForm, publicValues);
@@ -8185,7 +8188,12 @@ export default function App() {
         }
       }
       setPublicDuplicateError('');
+      publicSubmittingRef.current = true;
       setPublicSubmitting(true);
+      if (!publicSubmissionIdemKeyRef.current) {
+        publicSubmissionIdemKeyRef.current = `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      }
+      const clientSubmissionId = publicSubmissionIdemKeyRef.current;
       setPublicSubmitStage(
         claimBehavior.instantClaim
           ? 'Verifying live seminar claim window…'
@@ -8372,8 +8380,8 @@ export default function App() {
 
         // Fall back to the live app server endpoint if Firestore did not host this form (enforces server-side PIN, close-state & duplicate lock)
         if (!createdRecord && publicResolved?.fromServer) {
-          try {
-            const srvSubmitRes = await fetch(
+          const postToServer = () =>
+            fetch(
               `/api/public-forms/${encodeURIComponent(latestFormForCheck.id)}/submissions`,
               {
                 method: 'POST',
@@ -8383,9 +8391,19 @@ export default function App() {
                   data: stampedPublicData,
                   attachments: combinedAttachments.length > 0 ? combinedAttachments : undefined,
                   accessPin: publicSeminarPin,
+                  clientSubmissionId,
                 }),
               }
             );
+          try {
+            let srvSubmitRes: Response;
+            try {
+              srvSubmitRes = await postToServer();
+            } catch {
+              // Single automatic retry for transient mobile/Wi-Fi drops using same idempotency key
+              await new Promise((r) => setTimeout(r, 450));
+              srvSubmitRes = await postToServer();
+            }
             const srvBody = (await srvSubmitRes.json().catch(() => ({}))) as {
               record?: FormRecord;
               error?: string;
@@ -8393,6 +8411,7 @@ export default function App() {
             if (srvSubmitRes.ok && srvBody.record) {
               createdRecord = srvBody.record;
               alreadyPostedToServer = true;
+              publicSubmissionIdemKeyRef.current = '';
             } else if (srvSubmitRes.status === 403) {
               setPublicSeminarPinError(
                 srvBody.error || 'Incorrect seminar hall PIN. Please check the code on screen.'
@@ -8409,6 +8428,9 @@ export default function App() {
           } catch {
             // Retain firestoreSubmitError below
           }
+        }
+        if (createdRecord && !alreadyPostedToServer) {
+          publicSubmissionIdemKeyRef.current = '';
         }
 
         // Never silently fake a local-only save when live submission failed
@@ -8759,6 +8781,7 @@ export default function App() {
           })();
         }
       } finally {
+        publicSubmittingRef.current = false;
         setPublicSubmitting(false);
         setPublicSubmitStage('');
       }

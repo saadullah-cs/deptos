@@ -49,6 +49,11 @@ import {
   extractBearerToken,
 } from './src/utils/staffServerStore.ts';
 import { UniversityServerStore } from './src/utils/universityServerStore.ts';
+import {
+  LoginAttemptGuard,
+  SlidingWindowRateLimiter,
+  stripDangerousKeys,
+} from './src/utils/rateLimiter.ts';
 import brevoActionHandler from './api/brevo/[action].ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -241,7 +246,39 @@ function formatAiError(err: unknown, context: 'gemini' | 'groq' = 'groq'): { sta
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    next();
+  });
+
+  const standardJsonParser = express.json({ limit: '250kb' });
+  const largeJsonParser = express.json({ limit: '15mb' });
+  const LARGE_PAYLOAD_PREFIXES = [
+    '/api/gemini/',
+    '/api/extract/',
+    '/api/groq/',
+    '/api/certificates/',
+    '/api/university/workspaces/',
+    '/api/university/sync-registry',
+    '/api/public-forms/',
+    '/api/staff/sync-accounts',
+    '/api/staff/sync-workspace',
+  ];
+  app.use((req, res, next) => {
+    const useLarge = LARGE_PAYLOAD_PREFIXES.some((prefix) => req.path.startsWith(prefix));
+    const parser = useLarge ? largeJsonParser : standardJsonParser;
+    parser(req, res, (err) => {
+      if (err) return next(err);
+      if (req.body && typeof req.body === 'object') {
+        req.body = stripDangerousKeys(req.body);
+      }
+      return next();
+    });
+  });
   const sharedFormStore = new SharedFormStore();
   const certificateStore = new CertificateDiskStore();
   const dataDir = path.resolve(process.cwd(), 'data');
@@ -273,8 +310,10 @@ async function startServer() {
   const shortLinkCache = new Map<string, { shortUrl: string; provider: ShortLinkProvider }>();
 
   // Delegated Staff Access & Activity Audit Log API
-  const staffLoginFailures = new Map<string, { count: number; resetAt: number }>();
-  const deptLoginFailures = new Map<string, { count: number; resetAt: number }>();
+  const staffLoginGuard = new LoginAttemptGuard({ maxFailures: 5, lockoutMs: 15 * 60 * 1000 });
+  const deptLoginGuard = new LoginAttemptGuard({ maxFailures: 5, lockoutMs: 15 * 60 * 1000 });
+  const publicBurstLimiter = new SlidingWindowRateLimiter({ maxRequests: 120, windowMs: 60_000 });
+  const aiBurstLimiter = new SlidingWindowRateLimiter({ maxRequests: 30, windowMs: 60_000 });
 
   const requireAdminStaffControl: express.RequestHandler = (req, res, next) => {
     const bearer = extractBearerToken(req.headers.authorization);
@@ -420,17 +459,17 @@ async function startServer() {
 
   app.post('/api/staff/login', (req, res) => {
     const clientIp = resolveClientIp(req);
-    const now = Date.now();
-    const record = staffLoginFailures.get(clientIp);
-    if (record && record.resetAt > now && record.count >= 15) {
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const lock = staffLoginGuard.check(clientIp, username);
+    if (lock.blocked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
       return res.status(429).json({
         ok: false,
-        error: 'Too many failed staff login attempts. Please wait a few minutes and try again.',
+        error: `Too many failed login attempts. Please wait ${Math.ceil(lock.retryAfterSec / 60)} minute(s) and try again.`,
       });
     }
 
-    const username = typeof req.body?.username === 'string' ? req.body.username : '';
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
     const requestedSessionId =
       typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
     const result = staffStore.login(username, passcode, {
@@ -440,11 +479,15 @@ async function startServer() {
       sessionId: requestedSessionId,
     });
     if (!result.ok) {
-      const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
-      staffLoginFailures.set(clientIp, { count: nextCount, resetAt: now + 5 * 60 * 1000 });
-      return res.status(result.status).json({ ok: false, error: result.error });
+      const failState = staffLoginGuard.recordFailure(clientIp, username);
+      if (failState.blocked) {
+        res.setHeader('Retry-After', String(failState.retryAfterSec));
+      }
+      const status = result.status === 400 ? 400 : 401;
+      const error = result.status === 400 ? result.error : 'Invalid credentials.';
+      return res.status(status).json({ ok: false, error });
     }
-    staffLoginFailures.delete(clientIp);
+    staffLoginGuard.recordSuccess(clientIp, username);
     return res.json({
       ok: true,
       session: result.session,
@@ -551,17 +594,17 @@ async function startServer() {
 
   app.post('/api/university/department-login', (req, res) => {
     const clientIp = resolveClientIp(req);
-    const now = Date.now();
-    const record = deptLoginFailures.get(clientIp);
-    if (record && record.resetAt > now && record.count >= 15) {
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const lock = deptLoginGuard.check(clientIp, email);
+    if (lock.blocked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
       return res.status(429).json({
         ok: false,
-        error: 'Too many failed department login attempts. Please wait a few minutes and try again.',
+        error: `Too many failed login attempts. Please wait ${Math.ceil(lock.retryAfterSec / 60)} minute(s) and try again.`,
       });
     }
 
-    const email = typeof req.body?.email === 'string' ? req.body.email : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
     const deviceInfo =
       req.body?.deviceInfo && typeof req.body.deviceInfo === 'object'
@@ -573,11 +616,15 @@ async function startServer() {
       ipAddress: clientIp,
     });
     if (!result.ok) {
-      const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
-      deptLoginFailures.set(clientIp, { count: nextCount, resetAt: now + 5 * 60 * 1000 });
-      return res.status(result.status).json({ ok: false, error: result.error });
+      const failState = deptLoginGuard.recordFailure(clientIp, email);
+      if (failState.blocked) {
+        res.setHeader('Retry-After', String(failState.retryAfterSec));
+      }
+      const status = result.status === 400 ? 400 : 401;
+      const error = result.status === 400 ? result.error : 'Invalid credentials.';
+      return res.status(status).json({ ok: false, error });
     }
-    deptLoginFailures.delete(clientIp);
+    deptLoginGuard.recordSuccess(clientIp, email);
     return res.json({
       ok: true,
       session: result.session,
@@ -955,6 +1002,15 @@ async function startServer() {
   });
 
   // Health check (exposes only provider status booleans, never secret values)
+  app.use(['/api/gemini/', '/api/extract/', '/api/groq/'], (req, res, next) => {
+    const rl = aiBurstLimiter.check(resolveClientIp(req));
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      return res.status(429).json({ ok: false, error: 'AI service rate limit reached. Please wait a moment and try again.' });
+    }
+    return next();
+  });
+
   app.get('/api/health', (_req, res) => {
     const geminiKey = process.env.GEMINI_API_KEY?.trim() || process.env.API_KEY?.trim();
     const provider = resolveActiveProvider({
@@ -2177,6 +2233,11 @@ ${typeof contextSummary === 'string' ? contextSummary.slice(0, 14000) : 'No reco
   });
 
   app.post('/api/public-forms/:formId/submissions', (req, res) => {
+    const rl = publicBurstLimiter.check(resolveClientIp(req));
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      return res.status(429).json({ error: 'Too many submissions from this network right now. Please wait a few seconds and retry.' });
+    }
     const orgId =
       typeof req.body?.orgId === 'string'
         ? req.body.orgId
@@ -2189,6 +2250,8 @@ ${typeof contextSummary === 'string' ? contextSummary.slice(0, 14000) : 'No reco
       data: req.body?.data,
       attachments: req.body?.attachments,
       accessPin: typeof req.body?.accessPin === 'string' ? req.body.accessPin : undefined,
+      clientSubmissionId:
+        typeof req.body?.clientSubmissionId === 'string' ? req.body.clientSubmissionId : undefined,
     });
     if (!result.ok) {
       return res.status(result.status).json({
@@ -2210,6 +2273,11 @@ ${typeof contextSummary === 'string' ? contextSummary.slice(0, 14000) : 'No reco
   });
 
   app.get('/api/verify/:recordId', (req, res) => {
+    const rl = publicBurstLimiter.check(resolveClientIp(req));
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      return res.status(429).json({ error: 'Too many verification requests. Please wait a moment.' });
+    }
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const verified = sharedFormStore.verifyRecord(req.params.recordId, code);
     if (!verified) {

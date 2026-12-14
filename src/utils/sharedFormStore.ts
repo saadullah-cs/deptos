@@ -283,17 +283,35 @@ export class SharedFormStore {
     };
   }
 
+  private idempotencyCache = new Map<string, { workspaceId: string; record: FormRecord; submissionCount: number; expiresAt: number }>();
+
   submitPublicEntry(input: {
     formId: string;
     orgId?: string;
     data: unknown;
     attachments?: unknown;
     accessPin?: string;
+    clientSubmissionId?: string;
   }):
     | { ok: true; record: FormRecord; workspaceId: string; submissionCount: number }
     | { ok: false; status: number; error: string; fieldErrors?: Record<string, string> } {
     if (!isValidId(input.formId)) {
       return { ok: false, status: 400, error: 'Invalid form identifier.' };
+    }
+    const cleanIdemKey =
+      typeof input.clientSubmissionId === 'string' && isValidId(input.clientSubmissionId)
+        ? `${input.formId.trim()}:${input.clientSubmissionId.trim()}`
+        : '';
+    if (cleanIdemKey) {
+      const cached = this.idempotencyCache.get(cleanIdemKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return {
+          ok: true,
+          record: cached.record,
+          workspaceId: cached.workspaceId,
+          submissionCount: cached.submissionCount,
+        };
+      }
     }
     const entry = this.state.forms[input.formId.trim()];
     if (!entry) {
@@ -395,12 +413,28 @@ export class SharedFormStore {
     });
     this.persistToDisk();
 
-    return {
-      ok: true,
+    const resultPayload = {
+      ok: true as const,
       record,
       workspaceId: entry.workspaceId,
       submissionCount: existingForForm.length + 1,
     };
+    if (cleanIdemKey) {
+      const now = Date.now();
+      this.idempotencyCache.set(cleanIdemKey, {
+        workspaceId: entry.workspaceId,
+        record,
+        submissionCount: resultPayload.submissionCount,
+        expiresAt: now + 10 * 60 * 1000,
+      });
+      if (this.idempotencyCache.size > 500) {
+        for (const [k, v] of this.idempotencyCache.entries()) {
+          if (v.expiresAt <= now) this.idempotencyCache.delete(k);
+        }
+      }
+    }
+
+    return resultPayload;
   }
 
   listWorkspaceSubmissions(workspaceId: string, formId?: string): FormRecord[] {
